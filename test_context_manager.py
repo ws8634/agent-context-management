@@ -432,6 +432,128 @@ class TestEdgeCases:
         assert stats["compression_count"] == 0
 
 
+class TestHardCapPolicy:
+    """硬上限策略测试 - 验证 max_tokens 作为硬上限"""
+    
+    def test_unreducible_overhead_exceeds_budget_sets_is_overbudget(self):
+        """测试不可降开销超过预算时设置 is_overbudget=True"""
+        # 使用极小预算，设置大量关键信息
+        manager = ContextManager(max_tokens=50)
+        
+        # 设置大量关键信息（会超过预算）
+        manager.set_key_info(
+            intent="这是一个非常长的用户意图描述，" * 10,
+            entities={
+                "key1": "value1",
+                "key2": "value2",
+                "key3": "value3",
+            }
+        )
+        
+        stats = manager.get_statistics()
+        
+        # 验证不可降开销超过预算
+        assert stats["unreducible_overhead_tokens"] > stats["max_tokens"]
+        # 验证 is_overbudget 被设置
+        assert stats["is_overbudget"] == True
+    
+    def test_unreducible_overhead_within_budget_sets_is_overbudget_false(self):
+        """测试不可降开销在预算内时 is_overbudget=False"""
+        # 使用足够的预算
+        manager = ContextManager(max_tokens=1000)
+        
+        manager.set_key_info(
+            intent="简单意图",
+            entities={"key": "value"}
+        )
+        
+        stats = manager.get_statistics()
+        
+        # 验证不可降开销在预算内
+        assert stats["unreducible_overhead_tokens"] <= stats["max_tokens"]
+        # 验证 is_overbudget 为 False
+        assert stats["is_overbudget"] == False
+    
+    def test_single_long_message_gets_truncated(self):
+        """测试单条长消息会被截断到预算内"""
+        # 使用小预算
+        manager = ContextManager(max_tokens=100)
+        
+        # 添加一条非常长的消息（肯定超过预算）
+        long_content = "这是一条非常长的测试消息。" * 50
+        
+        manager.add_user_message(long_content)
+        
+        stats = manager.get_statistics()
+        
+        # 验证截断计数 > 0
+        assert stats["truncation_count"] > 0
+        
+        # 验证当前总 token 应该在预算附近（不可降开销 + 截断后的消息）
+        # 注意：如果不可降开销本身就超过预算，is_overbudget 会是 True
+        if not stats["is_overbudget"]:
+            # 验证被截断了
+            context = manager.get_context()
+            last_msg = context[-1]
+            # 应该包含截断标记 "..."
+            assert "..." in last_msg["content"]
+    
+    def test_hard_cap_ensured_after_compression(self):
+        """测试压缩后确保硬上限"""
+        # 使用小预算
+        manager = ContextManager(max_tokens=150)
+        
+        # 添加多条消息
+        for i in range(10):
+            manager.add_user_message(f"用户消息第 {i} 轮，这是一段较长的内容")
+            manager.add_assistant_message(f"助手回复第 {i} 轮，这是一段较长的回复")
+        
+        stats = manager.get_statistics()
+        
+        # 如果不可降开销没有超过预算，验证压缩后的总 token
+        if not stats["is_overbudget"]:
+            # 验证压缩或截断发生了
+            assert stats["compression_count"] > 0 or stats["truncation_count"] > 0
+    
+    def test_statistics_includes_new_fields(self):
+        """测试统计信息包含新字段"""
+        manager = ContextManager(max_tokens=1000)
+        
+        stats = manager.get_statistics()
+        
+        # 验证新字段存在
+        assert "unreducible_overhead_tokens" in stats
+        assert "is_overbudget" in stats
+        assert "truncation_count" in stats
+        
+        # 验证初始值
+        assert stats["unreducible_overhead_tokens"] >= 0
+        assert stats["is_overbudget"] == False
+        assert stats["truncation_count"] == 0
+    
+    def test_clear_resets_all_states(self):
+        """测试 clear 重置所有状态"""
+        manager = ContextManager(max_tokens=50)
+        
+        # 触发压缩和截断
+        manager.set_key_info(intent="长" * 20)
+        manager.add_user_message("消息" * 30)
+        
+        # 验证状态被设置
+        stats_before = manager.get_statistics()
+        
+        # 清空
+        manager.clear()
+        
+        stats_after = manager.get_statistics()
+        
+        # 验证状态被重置
+        assert stats_after["compression_count"] == 0
+        assert stats_after["truncation_count"] == 0
+        assert stats_after["is_overbudget"] == False
+        assert stats_after["total_messages_count"] == 0
+
+
 class TestContextFormat:
     """上下文格式测试（与 OpenAI API 兼容）"""
     

@@ -214,28 +214,45 @@ class ContextManager:
     3. 关键信息持久化：实体、意图、约束等结构化信息
     4. 动态预算切分：按总 token 预算自动调整
     
+    === max_tokens 硬上限策略 ===
+    max_tokens 表示上下文的硬上限（hard cap），即 get_context() 返回的内容
+    估算 token 数应尽可能 ≤ max_tokens。
+    
+    边界情况处理：
+    1. 不可降开销超过预算：
+       - 不可降开销 = 系统提示 + 关键信息
+       - 如果这部分已超过 max_tokens，无法进一步压缩
+       - 此时会设置 is_overbudget=True，并在统计中区分
+       
+    2. 单条消息超过预算：
+       - 如果滑动窗口只剩 1 条消息但仍超预算
+       - 会对这条消息进行截断
+       
+    3. 避免无限循环：
+       - 压缩迭代有最大次数限制
+       - 最后手段是截断最后一条消息
+    
     滑动窗口与摘要的边界行为：
     ┌─────────────────────────────────────────────────────────┐
     │                    总上下文结构                          │
     ├─────────────────────────────────────────────────────────┤
-    │  [系统提示] (可选)                                       │
-    │  [关键信息块] - 持久化，不被压缩                         │
-    │  [摘要块] - 窗口外内容的压缩摘要                         │
-    │  [滑动窗口] - 最近 K 轮对话，不被压缩                     │
+    │  [系统提示] (可选)  → 不可降开销                          │
+    │  [关键信息块]       → 不可降开销                          │
+    │  [摘要块]           → 可压缩                              │
+    │  [滑动窗口]         → 可移出/可截断                        │
     └─────────────────────────────────────────────────────────┘
     
-    预算分配优先级：
-    1. 关键信息块（必须保留）
-    2. 滑动窗口（尽可能多保留最近对话）
-    3. 摘要块（剩余预算分配给摘要）
+    预算分配优先级（从高到低）：
+    1. 不可降开销（系统提示 + 关键信息）→ 必须保留
+    2. 滑动窗口（尽可能多保留最近对话）→ 可移出旧消息
+    3. 摘要块（剩余预算分配给摘要）→ 可二次压缩/截断
     
-    触发压缩的条件：
-    - 追加新消息后，总 token 超过 max_tokens
-    - 压缩流程：
-      1. 计算关键信息占用的 token
-      2. 从最早的对话轮次开始，移出滑动窗口
-      3. 移出的轮次并入摘要队列
-      4. 重新估算总 token，直到在预算内
+    压缩流程：
+    1. 计算不可降开销
+    2. 如果不可降开销 > max_tokens → 标记为 overbudget
+    3. 否则，计算剩余预算
+    4. 逐步移出最早的消息到摘要队列
+    5. 如果只剩 1 条消息仍超预算 → 截断这条消息
     """
     
     def __init__(
@@ -274,6 +291,12 @@ class ContextManager:
         
         # 统计信息
         self._compression_count: int = 0  # 压缩触发次数
+        self._truncation_count: int = 0  # 截断触发次数
+        self._is_overbudget: bool = False  # 是否因不可降开销而超出预算
+        
+        # 常量配置
+        self._max_compression_iterations: int = 100  # 防止无限循环
+        self._min_message_length: int = 10  # 截断后的最小消息长度
     
     def add_message(self, role: Role, content: str) -> None:
         """
@@ -344,6 +367,8 @@ class ContextManager:
         self._current_summary = ""
         self._key_info = KeyInfo()
         self._compression_count = 0
+        self._truncation_count = 0
+        self._is_overbudget = False
     
     def get_context(self) -> List[Dict[str, str]]:
         """
@@ -386,6 +411,14 @@ class ContextManager:
         """
         获取上下文统计信息
         
+        统计指标说明：
+        - max_tokens: 请求的预算上限（硬上限）
+        - current_total_tokens: 当前上下文的总 token 估算值
+        - unreducible_overhead_tokens: 不可降开销（系统提示 + 关键信息）
+        - is_overbudget: 是否因不可降开销而超出预算
+          - 当 is_overbudget=True 时，即使压缩也无法满足预算
+          - 此时 current_total_tokens 可能 > max_tokens
+        
         Returns:
             包含统计信息的字典
         """
@@ -397,15 +430,26 @@ class ContextManager:
         key_info_tokens = self._key_info.estimate_tokens(self.token_estimator)
         summary_tokens = self.token_estimator(self._current_summary) if self._current_summary else 0
         
+        # 计算不可降开销
+        unreducible_overhead = 0
+        if self.system_prompt:
+            unreducible_overhead += self.token_estimator(self.system_prompt)
+        key_info_msg = self._format_key_info()
+        if key_info_msg:
+            unreducible_overhead += self.token_estimator(key_info_msg)
+        
         return {
             "max_tokens": self.max_tokens,
             "current_total_tokens": total_tokens,
+            "unreducible_overhead_tokens": unreducible_overhead,
+            "is_overbudget": self._is_overbudget,
             "window_size": len(self._window_messages),
             "window_tokens": window_tokens,
             "summarized_count": len(self._summarized_messages),
             "summary_tokens": summary_tokens,
             "key_info_tokens": key_info_tokens,
             "compression_count": self._compression_count,
+            "truncation_count": self._truncation_count,
             "total_messages_count": len(self._all_messages),
         }
     
@@ -467,82 +511,164 @@ class ContextManager:
         
         return total
     
+    def _truncate_message(self, message: Message, target_tokens: int) -> Message:
+        """
+        截断消息到目标 token 数
+        
+        Args:
+            message: 原始消息
+            target_tokens: 目标 token 数
+        
+        Returns:
+            截断后的消息
+        """
+        if message.estimate_tokens(self.token_estimator) <= target_tokens:
+            return message
+        
+        content = message.content
+        min_length = self._min_message_length
+        
+        # 二分法查找合适的截断点
+        low = 0
+        high = len(content)
+        best_cut = min_length
+        
+        while low <= high:
+            mid = (low + high) // 2
+            if mid <= min_length:
+                low = mid + 1
+                continue
+            
+            truncated = content[:mid] + "..."
+            estimated = self.token_estimator(truncated)
+            
+            if estimated <= target_tokens:
+                best_cut = mid
+                low = mid + 1
+            else:
+                high = mid - 1
+        
+        # 应用截断
+        if best_cut < len(content):
+            new_content = content[:best_cut] + "..."
+            return Message(role=message.role, content=new_content, timestamp=message.timestamp)
+        
+        return message
+    
     def _check_budget_and_compress(self) -> None:
         """
-        检查预算并在必要时触发压缩
+        检查预算并在必要时触发压缩（硬上限策略）
         
-        压缩流程：
-        1. 计算固定开销（关键信息 + 系统提示）
-        2. 计算剩余预算
-        3. 如果滑动窗口超出预算，将最早的消息移入摘要队列
-        4. 重新生成摘要
-        5. 重复直到总预算在限制内
+        === 硬上限压缩流程 ===
+        1. 计算不可降开销 = 系统提示 + 关键信息
+        2. 如果不可降开销 > max_tokens：
+           - 设置 is_overbudget=True
+           - 发出警告
+           - 返回（无法进一步压缩）
+        3. 否则，重置 is_overbudget=False
+        4. 计算剩余预算 = max_tokens - 不可降开销
+        5. 循环压缩（最多 _max_compression_iterations 次）：
+           a. 计算当前总 token
+           b. 如果 <= max_tokens：完成
+           c. 如果窗口消息 > 1：
+              - 移出最早的消息到摘要队列
+              - 压缩计数 +=1
+              - 重新计算摘要
+           d. 否则（窗口消息 == 1）：
+              - 截断这条消息
+              - 截断计数 +=1
+              - 完成
         
-        边界行为：
-        - 关键信息和系统提示永远不会被压缩
-        - 如果固定开销已超过预算，发出警告但不强制压缩
+        === 边界行为 ===
+        - 不可降开销永远不会被压缩
+        - 如果不可降开销已超预算，设置 is_overbudget=True
         - 滑动窗口至少保留 1 轮对话（最近的一条）
+        - 最后手段：截断最后一条消息
+        - 有最大迭代次数限制，防止无限循环
         """
-        current_tokens = self._estimate_total_tokens()
-        
-        # 预算充足，无需压缩
-        if current_tokens <= self.max_tokens:
-            return
-        
-        # 计算固定开销（关键信息 + 系统提示）
-        fixed_overhead = 0
+        # 计算不可降开销（系统提示 + 关键信息）
+        unreducible_overhead = 0
         if self.system_prompt:
-            fixed_overhead += self.token_estimator(self.system_prompt)
+            unreducible_overhead += self.token_estimator(self.system_prompt)
         key_info_msg = self._format_key_info()
         if key_info_msg:
-            fixed_overhead += self.token_estimator(key_info_msg)
+            unreducible_overhead += self.token_estimator(key_info_msg)
         
-        # 固定开销已超过预算，发出警告
-        if fixed_overhead >= self.max_tokens:
-            print(f"警告: 固定开销（{fixed_overhead} tokens）已超过预算（{self.max_tokens} tokens）")
+        # 情况 1：不可降开销已超过预算
+        if unreducible_overhead >= self.max_tokens:
+            self._is_overbudget = True
+            print(f"警告: 不可降开销（{unreducible_overhead} tokens）已超过预算（{self.max_tokens} tokens）")
+            print(f"      不可降开销 = 系统提示 + 关键信息，这部分无法被压缩")
             return
         
-        # 剩余预算
-        remaining_budget = self.max_tokens - fixed_overhead
-        # 摘要预算占比
-        summary_budget = int(remaining_budget * self.summary_token_ratio)
-        # 窗口预算
-        window_budget = remaining_budget - summary_budget
+        # 情况 2：可以尝试压缩
+        self._is_overbudget = False
         
-        # 逐步将最早的消息移入摘要队列
-        while len(self._window_messages) > 1:  # 至少保留 1 轮
-            window_tokens = sum(
-                msg.estimate_tokens(self.token_estimator) 
-                for msg in self._window_messages
-            )
-            
-            if window_tokens <= window_budget:
-                break
-            
-            # 将最早的消息移入摘要队列
-            oldest = self._window_messages.pop(0)
-            self._summarized_messages.append(oldest)
-            self._compression_count += 1
+        # 计算剩余预算
+        remaining_budget = self.max_tokens - unreducible_overhead
         
-        # 重新生成摘要（如果有待摘要的消息）
-        if self._summarized_messages:
-            # 计算当前摘要和窗口的总 token
-            current_total = fixed_overhead
+        # 最大迭代次数，防止无限循环
+        iterations = 0
+        
+        while iterations < self._max_compression_iterations:
+            iterations += 1
+            
+            # 计算当前总 token（不含不可降开销）
+            current_tokens = 0
             if self._current_summary:
-                current_total += self.token_estimator(self._current_summary)
-            window_tokens = sum(
-                msg.estimate_tokens(self.token_estimator) 
-                for msg in self._window_messages
-            )
-            current_total += window_tokens
+                current_tokens += self.token_estimator(self._current_summary)
+            for msg in self._window_messages:
+                current_tokens += msg.estimate_tokens(self.token_estimator)
             
-            # 如果仍超出预算，需要更激进的摘要
-            available_summary_budget = self.max_tokens - fixed_overhead - window_tokens
-            if available_summary_budget > 0:
-                self._current_summary = self.summarizer.summarize(
-                    self._summarized_messages,
-                    max_tokens=available_summary_budget
-                )
+            # 检查是否在预算内
+            if current_tokens <= remaining_budget:
+                return
+            
+            # 尝试压缩
+            if len(self._window_messages) > 1:
+                # 策略 1：移出最早的消息到摘要队列
+                oldest = self._window_messages.pop(0)
+                self._summarized_messages.append(oldest)
+                self._compression_count += 1
+                
+                # 重新计算摘要预算
+                # 窗口预算 = 剩余预算 * (1 - summary_token_ratio)
+                window_budget = int(remaining_budget * (1 - self.summary_token_ratio))
+                summary_budget = remaining_budget - window_budget
+                
+                # 重新生成摘要
+                if summary_budget > 0 and self._summarized_messages:
+                    self._current_summary = self.summarizer.summarize(
+                        self._summarized_messages,
+                        max_tokens=summary_budget
+                    )
+            else:
+                # 策略 2：只剩 1 条消息，必须截断
+                if self._window_messages:
+                    last_msg = self._window_messages[0]
+                    
+                    # 计算可用预算（扣除摘要）
+                    available_for_last = remaining_budget
+                    if self._current_summary:
+                        available_for_last -= self.token_estimator(self._current_summary)
+                    
+                    # 确保至少有最小预算
+                    if available_for_last < self._min_message_length:
+                        available_for_last = self._min_message_length
+                    
+                    # 截断消息
+                    truncated_msg = self._truncate_message(last_msg, available_for_last)
+                    
+                    # 只有实际截断了才更新
+                    if truncated_msg.content != last_msg.content:
+                        self._window_messages[0] = truncated_msg
+                        self._truncation_count += 1
+                
+                # 无法进一步压缩
+                return
+        
+        # 超过最大迭代次数
+        print(f"警告: 压缩迭代超过最大次数（{self._max_compression_iterations}）")
 
 
 # ============================================================================
